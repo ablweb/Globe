@@ -1,0 +1,347 @@
+import argparse, json, math, os
+
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ne50.geojson')
+
+GAP_DEG = 4.0           # union-find linkage threshold (approx great-circle degrees)
+DP_TOL = 0.045          # douglas-peucker tolerance in degrees (gentle - keeps coastline detail/smoothness)
+TINY_AREA_DEG2 = 0.25   # ~ area cutoff (deg^2, cos-lat scaled) below which entity is "tiny" -> gets a circle marker
+MIN_PIECE_AREA = 0.0    # don't drop islands - was creating holes in archipelagos
+MIN_PIECES_TO_FILTER = 999999  # effectively disabled
+
+# --simple mode drops dependencies/territories, non-UN-recognized states, and
+# small islands/microstates - with three carve-outs, tuned by hand rather than
+# by a strict rule, since "is this important enough to keep" isn't something
+# geometry/UN-membership alone can answer:
+#
+# 1. ALWAYS_KEEP_ASIS: kept as their own entity no matter what the
+#    dependency/UN-membership/area rules below would otherwise do. Antarctica
+#    is here so the globe doesn't get a hole at the south pole; the rest are
+#    self-governing or widely-relevant places (Kosovo, Taiwan, Palestine) or
+#    small states/territories judged notable enough to survive the area cutoff
+#    (Luxembourg, Andorra, Monaco, Malta, Hong Kong, Singapore, Bahrain,
+#    Liechtenstein, Macao).
+# 2. MERGE_INTO: contested/breakaway territories that get folded into the
+#    country that actually administers them, rather than left as a hole - e.g.
+#    Western Sahara renders as part of Morocco. The two rings share an exact
+#    boundary chain in the source data, so this is a real geometric dissolve
+#    (cancel the shared edges, re-chain what's left into one ring) - the
+#    result is one seamless landmass with no internal border line, not just a
+#    same-colored neighbor. Falls back to a same-name-but-separate-ring piece
+#    (border line still visible) if a pair doesn't dissolve cleanly. This is a
+#    simplification for a personal map, not a claim about who "should" hold
+#    the territory.
+# 3. Everything else falls through to the generic rule: keep only if the
+#    feature governs itself (ADMIN == SOVEREIGNT) and is a UN member state.
+ALWAYS_KEEP_ASIS = {
+    'Antarctica', 'Kosovo', 'Taiwan', 'Palestine',
+    'Luxembourg', 'Andorra', 'Monaco', 'Malta', 'Hong Kong S.A.R.',
+    'Singapore', 'Bahrain', 'Liechtenstein', 'Macao S.A.R',
+}
+MERGE_INTO = {
+    'Western Sahara': 'Morocco',
+    'Northern Cyprus': 'Cyprus',
+    'Somaliland': 'Somalia',
+    'Siachen Glacier': 'India',
+}
+NON_UN_SOVEREIGN_DROP = {'Vatican'}
+
+# --game mode: for the strategic-game build, tier below --simple. No
+# microstates at all (even the ones --simple hand-picks to keep). Non-island
+# microstates get geometrically dissolved into the neighbor they're most
+# tied to (same dissolve mechanism as MERGE_INTO); island ones (Malta, Hong
+# Kong, Singapore, Bahrain, Macao) have no land border to dissolve into, so
+# they just fall through to the normal small-area drop.
+GAME_KEEP_ASIS = {'Antarctica', 'Kosovo', 'Taiwan', 'Palestine'}
+GAME_MICROSTATE_MERGE = {
+    'Luxembourg': 'Belgium',
+    'Andorra': 'Spain',
+    'Monaco': 'France',
+    'Liechtenstein': 'Switzerland',
+}
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--simple', action='store_true',
+                     help='drop dependencies/territories, non-UN-recognized states, and small islands/microstates')
+parser.add_argument('--game', action='store_true',
+                     help='simple mode, plus drop ALL microstates - non-island ones merge into their closest neighbor')
+parser.add_argument('--min-area', type=float, default=None,
+                     help='in --simple/--game mode, drop entities/pieces smaller than this (deg^2, cos-lat scaled). Default: same as TINY_AREA_DEG2 (%.2f)' % TINY_AREA_DEG2)
+parser.add_argument('--out', default=None, help='output path (default: entities.json, or entities.simple.json/entities.game.json)')
+args = parser.parse_args()
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+TIER = 'game' if args.game else ('simple' if args.simple else 'full')
+SIMPLE = args.simple or args.game
+KEEP_ASIS = GAME_KEEP_ASIS if TIER == 'game' else ALWAYS_KEEP_ASIS
+EFFECTIVE_MERGE_INTO = dict(MERGE_INTO)
+if TIER == 'game':
+    EFFECTIVE_MERGE_INTO.update(GAME_MICROSTATE_MERGE)
+SIMPLE_MIN_AREA_DEG2 = args.min_area if args.min_area is not None else TINY_AREA_DEG2
+OUT = args.out or {
+    'game': os.path.join(SCRIPT_DIR, 'entities.game.json'),
+    'simple': os.path.join(SCRIPT_DIR, 'entities.simple.json'),
+    'full': os.path.join(SCRIPT_DIR, 'entities.json'),
+}[TIER]
+
+d = json.load(open(SRC))
+
+def lonlat_to_xyz(lon, lat):
+    lo = math.radians(lon); la = math.radians(lat)
+    return (math.cos(la)*math.cos(lo), math.cos(la)*math.sin(lo), math.sin(la))
+
+def norm3(v):
+    n = math.sqrt(sum(c*c for c in v)) or 1e-9
+    return (v[0]/n, v[1]/n, v[2]/n)
+
+def add3(a,b): return (a[0]+b[0], a[1]+b[1], a[2]+b[2])
+
+def ang_dist(v1, v2):
+    dot = max(-1.0, min(1.0, v1[0]*v2[0]+v1[1]*v2[1]+v1[2]*v2[2]))
+    return math.degrees(math.acos(dot))
+
+def ring_area_centroid(ring):
+    pts = ring[:-1] if ring[0] == ring[-1] else ring
+    xyz = [lonlat_to_xyz(p[0], p[1]) for p in pts]
+    c = (0.0,0.0,0.0)
+    for v in xyz: c = add3(c, v)
+    c = norm3(c)
+    radius = max(ang_dist(c, v) for v in xyz) if xyz else 0.0
+    n = len(pts)
+    area = 0.0
+    for i in range(n):
+        x1,y1 = pts[i]; x2,y2 = pts[(i+1)%n]
+        area += x1*y2 - x2*y1
+    area = abs(area)/2.0
+    mean_lat = sum(p[1] for p in pts)/max(1,len(pts))
+    area *= max(0.05, math.cos(math.radians(mean_lat)))
+    return c, radius, area
+
+def poly_outer_rings(geom):
+    """[(polygon_index, outer_ring), ...] for a Polygon/MultiPolygon geometry
+    (ignores holes - none of the MERGE_INTO pairs have any)."""
+    if geom['type'] == 'MultiPolygon':
+        return [(i, poly[0]) for i, poly in enumerate(geom['coordinates'])]
+    return [(0, geom['coordinates'][0])]
+
+def ring_edges(ring, nd=6):
+    pts = [(round(p[0], nd), round(p[1], nd)) for p in ring]
+    if pts[0] == pts[-1]:
+        pts = pts[:-1]
+    n = len(pts)
+    return [(pts[i], pts[(i + 1) % n]) for i in range(n)]
+
+def dissolve_shared_boundary(ring_a, ring_b):
+    """Union of two rings that share an exact boundary chain: cancel edges
+    that appear in both (in opposite directions - how adjacent polygons trace
+    a shared border), then re-chain what's left into a single ring. Returns
+    None (caller should fall back) if there's no shared boundary, or if what's
+    left doesn't reduce to exactly one closed loop (e.g. two disjoint contact
+    points) - this only handles the common "one shared border chain" case, not
+    general polygon union."""
+    ea, eb = ring_edges(ring_a), ring_edges(ring_b)
+    eb_rev, ea_rev = set((y, x) for x, y in eb), set((y, x) for x, y in ea)
+    remaining = [e for e in ea if e not in eb_rev] + [e for e in eb if e not in ea_rev]
+    if len(remaining) == len(ea) + len(eb):
+        return None
+    nxt = {}
+    for a, b in remaining:
+        if a in nxt:
+            return None
+        nxt[a] = b
+    start = remaining[0][0]
+    loop = [start]
+    seen = {start}
+    cur = nxt[start]
+    while cur != start:
+        if cur in seen or cur not in nxt:
+            return None
+        loop.append(cur)
+        seen.add(cur)
+        cur = nxt[cur]
+    if len(seen) != len(nxt):
+        return None
+    loop.append(start)
+    return [[x, y] for x, y in loop]
+
+def union_find(n):
+    parent = list(range(n))
+    def find(x):
+        while parent[x]!=x:
+            parent[x]=parent[parent[x]]
+            x=parent[x]
+        return x
+    def union(a,b):
+        ra,rb=find(a),find(b)
+        if ra!=rb: parent[ra]=rb
+    return find, union
+
+def perp_dist(p, a, b):
+    # perpendicular distance of point p from segment a-b (planar, deg space)
+    if a == b:
+        return math.hypot(p[0]-a[0], p[1]-a[1])
+    dx, dy = b[0]-a[0], b[1]-a[1]
+    t = ((p[0]-a[0])*dx + (p[1]-a[1])*dy) / (dx*dx+dy*dy)
+    t = max(0.0, min(1.0, t))
+    projx, projy = a[0]+t*dx, a[1]+t*dy
+    return math.hypot(p[0]-projx, p[1]-projy)
+
+def douglas_peucker(points, tol):
+    if len(points) < 3:
+        return points[:]
+    dmax = 0.0; idx = 0
+    a, b = points[0], points[-1]
+    for i in range(1, len(points)-1):
+        dist = perp_dist(points[i], a, b)
+        if dist > dmax:
+            idx = i; dmax = dist
+    if dmax > tol:
+        left = douglas_peucker(points[:idx+1], tol)
+        right = douglas_peucker(points[idx:], tol)
+        return left[:-1] + right
+    else:
+        return [a, b]
+
+def simplify_ring(ring, tol):
+    closed = ring[0] == ring[-1]
+    pts = ring[:-1] if closed else ring[:]
+    if len(pts) <= 8:
+        out = pts if not closed else pts
+        return [[round(x,4), round(y,4)] for x,y in out]
+    simplified = douglas_peucker(pts, tol)
+    if len(simplified) < 4:
+        simplified = pts
+    return [[round(x,4), round(y,4)] for x,y in simplified]
+
+merged_away = set()      # source names whose geometry got dissolved into their target
+merge_fallback = dict(EFFECTIVE_MERGE_INTO)  # pairs that couldn't be cleanly dissolved -> old labeled-piece behavior
+
+if SIMPLE:
+    features_by_name = {}
+    for f in d['features']:
+        n = f['properties'].get('ADMIN') or f['properties'].get('NAME')
+        if n and n not in features_by_name:
+            features_by_name[n] = f
+    for src_name, dst_name in EFFECTIVE_MERGE_INTO.items():
+        src_f, dst_f = features_by_name.get(src_name), features_by_name.get(dst_name)
+        if not src_f or not dst_f:
+            continue
+        src_rings = poly_outer_rings(src_f['geometry'])
+        if len(src_rings) != 1:
+            print('NOTE: %s has multiple polygons - skipping geometric dissolve, falling back to labeled piece' % src_name)
+            continue
+        _, src_ring = src_rings[0]
+        # dst may be a MultiPolygon (e.g. India, with offshore islands) - try
+        # every one of its polygons and dissolve into whichever one actually
+        # shares a boundary with the source; leave dst's other polygons alone.
+        dst_geom = dst_f['geometry']
+        dst_is_multi = dst_geom['type'] == 'MultiPolygon'
+        dst_polys = [list(p) for p in (dst_geom['coordinates'] if dst_is_multi else [dst_geom['coordinates']])]
+        merged = match_idx = None
+        for pi, poly in enumerate(dst_polys):
+            candidate = dissolve_shared_boundary(src_ring, poly[0])
+            if candidate is not None:
+                merged, match_idx = candidate, pi
+                break
+        if merged is None:
+            print('NOTE: could not cleanly dissolve %s into %s - falling back to labeled piece' % (src_name, dst_name))
+            continue
+        dst_polys[match_idx] = [merged] + dst_polys[match_idx][1:]  # keep any holes on that polygon
+        dst_f['geometry'] = ({'type': 'MultiPolygon', 'coordinates': dst_polys} if dst_is_multi
+                              else {'type': 'Polygon', 'coordinates': dst_polys[0]})
+        merged_away.add(src_name)
+        del merge_fallback[src_name]
+
+entities = []
+skipped_names = []
+dropped_dependency = []
+dropped_non_un = []
+dropped_small = []
+
+for f in d['features']:
+    props = f['properties']
+    name = props.get('ADMIN') or props.get('NAME') or 'Unknown'
+    g = f['geometry']
+    if g is None:
+        continue
+
+    if SIMPLE and name in merged_away:
+        continue
+
+    if SIMPLE and name not in KEEP_ASIS and name not in EFFECTIVE_MERGE_INTO:
+        sovereignt = props.get('SOVEREIGNT')
+        if name != sovereignt:
+            dropped_dependency.append(name)
+            continue
+        if name in NON_UN_SOVEREIGN_DROP:
+            dropped_non_un.append(name)
+            continue
+
+    polys = g['coordinates'] if g['type'] == 'MultiPolygon' else [g['coordinates']]
+    stats = [ring_area_centroid(p[0]) for p in polys]
+    n = len(polys)
+    find, union = union_find(n)
+    for i in range(n):
+        ci, ri, _ = stats[i]
+        for j in range(i+1, n):
+            cj, rj, _ = stats[j]
+            if ang_dist(ci, cj) - ri - rj < GAP_DEG:
+                union(i, j)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    cluster_list = []
+    for idxs in groups.values():
+        total_area = sum(stats[i][2] for i in idxs)
+        # main polygon of this cluster = largest single polygon (for centroid)
+        main_idx = max(idxs, key=lambda i: stats[i][2])
+        c = stats[main_idx][0]
+        lon = math.degrees(math.atan2(c[1], c[0]))
+        lat = math.degrees(math.asin(max(-1,min(1,c[2]))))
+        cluster_list.append({'idxs': idxs, 'area': total_area, 'centroid': [round(lon,3), round(lat,3)]})
+
+    cluster_list.sort(key=lambda c: -c['area'])
+
+    force_keep = SIMPLE and (name in KEEP_ASIS or name in EFFECTIVE_MERGE_INTO)
+    for ci, cl in enumerate(cluster_list):
+        if SIMPLE and not force_keep and cl['area'] < SIMPLE_MIN_AREA_DEG2:
+            dropped_small.append(name if ci == 0 else name + ' (piece)')
+            continue
+        idxs = cl['idxs']
+        if len(idxs) >= MIN_PIECES_TO_FILTER:
+            kept = [i for i in idxs if stats[i][2] >= MIN_PIECE_AREA]
+            if kept:
+                idxs = kept
+        rings_out = []
+        for i in idxs:
+            poly = polys[i]
+            # adaptive tolerance: don't destroy small islands
+            _, radius, _ = stats[i]
+            tol = min(DP_TOL, max(radius/10.0, 0.008))
+            simplified_poly = [simplify_ring(r, tol) for r in poly]
+            rings_out.append(simplified_poly)
+        merged_into = merge_fallback.get(name)
+        entities.append({
+            'n': merged_into or name,
+            'main': (ci == 0) and not merged_into,
+            'tiny': cl['area'] < TINY_AREA_DEG2,
+            'c': cl['centroid'],
+            'a': round(cl['area'], 4),
+            'rings': rings_out,
+        })
+
+with open(OUT, 'w') as fh:
+    json.dump(entities, fh, separators=(',', ':'))
+
+print('mode:', TIER, '(min-area=%.3f)' % SIMPLE_MIN_AREA_DEG2 if SIMPLE else '')
+print('entities:', len(entities))
+print('tiny:', sum(1 for e in entities if e['tiny']))
+print('territories (non-main):', sum(1 for e in entities if not e['main']))
+if SIMPLE:
+    print('dropped as dependency/territory (%d):' % len(dropped_dependency), sorted(set(dropped_dependency)))
+    print('dropped as non-UN-recognized (%d):' % len(dropped_non_un), sorted(set(dropped_non_un)))
+    print('dropped as too small (%d):' % len(dropped_small), sorted(set(dropped_small)))
+print('output size bytes:', os.path.getsize(OUT))
+
+areas = sorted(e['a'] for e in entities)
+print('min area', areas[0], 'median', areas[len(areas)//2], 'p90', areas[int(len(areas)*0.9)])

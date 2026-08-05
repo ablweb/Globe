@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Globe</title>
+<style>
+  html,body{margin:0;height:100%;background:#05070a;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;}
+  #app{position:fixed;inset:0;cursor:grab;}
+  #app.dragging{cursor:grabbing;}
+  canvas{display:block;outline:none;}
+  #leaderSvg{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:9;}
+  /* A lighter variant of the accent color - not the same solid color as the
+     hover outline or the selection fill. */
+  #leaderLine{fill:none;stroke:#f3cf9c;stroke-width:1.5;opacity:0.75;}
+  /* Hover box stacked above the target box, each positioned independently
+     every frame in JS via left/top in px (always - never toggled to/from
+     "auto" or a %, which is what broke the transition between curve and
+     static mode: browsers can't animate to/from "auto"). Stacked
+     top-to-bottom starting 10% from the top; each one's LEFT edge follows
+     the globe's curve at its own row when there's room, so the stack is
+     offset sideways by the horizon as it goes down. */
+  #hoverBox, #targetBox{position:fixed;left:70%;top:10%;z-index:10;pointer-events:none;transition:top 120ms ease-out,left 120ms ease-out;}
+  /* One shared style for both boxes: 2 text colors (accent label, light
+     content) and 3 sizes (label, primary data, secondary data). No rounded
+     corners, no shadows. */
+  .infoBox{padding:9px 13px;background:rgba(9,12,17,0.92);border:1px solid rgba(255,255,255,0.16);color:#dde2ea;}
+  .infoBox .label{display:block;font-size:10px;font-weight:700;letter-spacing:1.4px;color:#e0a458;margin-bottom:5px;}
+  .infoBox .primary{font-size:15px;font-weight:600;}
+  .infoBox .secondary{font-size:11px;font-weight:400;margin-top:3px;}
+  #hoverBox{min-width:140px;}
+  #targetBox{min-width:210px;opacity:0;transition:opacity 150ms ease,top 120ms ease-out,left 120ms ease-out;}
+  /* Static (not curve-following like hover/target): fixed at 10% from the
+     left, vertically centered, regardless of zoom/camera. Tied to selection,
+     not hover, and unlike the other two boxes it's actually interactive (a
+     real Leaflet map, not a static readout) - so, unlike them, it must
+     accept pointer events. It sits above the canvas, so that's scoped to
+     this element: the globe underneath simply never receives events the
+     browser delivers to this box first.
+     pointer-events starts none: even while invisible (opacity 0, no country
+     selected) this box still occupies its fixed position over the globe -
+     without this it would silently eat clicks meant for the canvas
+     underneath. Selection toggles it to auto (see setSelection/clearSelection). */
+  #satBox{position:fixed;left:1%;top:50%;transform:translateY(-50%);z-index:10;pointer-events:none;opacity:0;transition:opacity 150ms ease;width:620px;}
+  #sat-map{width:620px;height:540px;margin-top:6px;background:#11151c;cursor:grab;}
+  #sat-map.leaflet-drag-target{cursor:grabbing;}
+  /* Esri's World Imagery usage terms require the attribution credit to stay
+     visible - shrunk and darkened to match the rest of the UI rather than
+     Leaflet's default light control chrome, not removed. */
+  #satBox .leaflet-control-attribution{background:rgba(9,12,17,0.75);color:#7a8290;font-size:9px;padding:1px 5px;}
+  #satBox .leaflet-control-attribution a{color:#a8b0bd;}
+  #satBox .leaflet-control-zoom a{background:rgba(9,12,17,0.85);color:#dde2ea;border-color:rgba(255,255,255,0.16);}
+  #satBox .leaflet-control-zoom a:hover{background:rgba(20,24,32,0.95);}
+  #satBox .leaflet-control-zoom a:focus{outline:none;background:rgba(9,12,17,0.85);}
+  #hint{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);color:#4b5261;font-size:12px;letter-spacing:.4px;pointer-events:none;user-select:none;transition:opacity 400ms ease;}
+  #loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#4b5261;font-size:13px;letter-spacing:.5px;background:#05070a;z-index:30;transition:opacity 300ms ease;}
+</style>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+</head>
+<body>
+<div id="app"></div>
+<svg id="leaderSvg"><polyline id="leaderLine" points=""></polyline></svg>
+<div id="hoverBox" class="infoBox">
+  <span class="label">HOVER</span>
+  <div class="primary" id="hover-name">&mdash;</div>
+  <div class="secondary" id="hover-coord"></div>
+</div>
+<div id="targetBox" class="infoBox">
+  <span class="label">TARGET</span>
+  <div class="primary" id="target-name"></div>
+  <div class="secondary" id="target-sub"></div>
+</div>
+<div id="satBox" class="infoBox">
+  <span class="label">SATELLITE</span>
+  <div id="sat-map"></div>
+</div>
+<div id="hint">drag to rotate &middot; scroll to zoom &middot; click to select</div>
+<div id="loading">loading globe&hellip;</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<script src="https://unpkg.com/earcut@2.2.4/dist/earcut.min.js"></script>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js", "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/" } }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+/* entities: n=name main=is primary part tiny=gets locator ring
+   c=[lon,lat] centroid a=approx area rings=[[exteriorRing,...holes], ...] */
+const DATA = __DATA__;
+
+const R = 100;
+const hoverBox = document.getElementById("hoverBox");
+const hoverNameEl = document.getElementById("hover-name");
+const hoverCoordEl = document.getElementById("hover-coord");
+const targetBox = document.getElementById("targetBox");
+const targetNameEl = document.getElementById("target-name");
+const targetSubEl = document.getElementById("target-sub");
+const satBox = document.getElementById("satBox");
+// Esri World Imagery, served as plain XYZ tiles - same keyless public
+// service as the single-image export endpoint, just tile-based so Leaflet
+// can pan/zoom it like a normal slippy map. Initialized once up front (the
+// container has a fixed CSS size even while satBox is opacity:0, so Leaflet
+// measures it correctly at init - no invalidateSize() dance needed later).
+const satMap = L.map("sat-map", { attributionControl: true, zoomControl: true }).setView([20, 0], 2);
+L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+  maxZoom: 19,
+  attribution: "Esri, Maxar, Earthstar Geographics, and the GIS User Community",
+}).addTo(satMap);
+// Esri's reference overlay - transparent tiles with just political
+// boundaries/labels, meant to sit on top of World Imagery (the standard
+// "hybrid" pairing) - same keyless service, no separate account/key needed.
+L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}", {
+  maxZoom: 19,
+}).addTo(satMap);
+const leaderLine = document.getElementById("leaderLine");
+const hint = document.getElementById("hint");
+const loading = document.getElementById("loading");
+const app = document.getElementById("app");
+
+/* lon/lat -> xyz. North = +Y. Verified against real coordinates so that
+   increasing longitude (east) moves points toward +X (screen-right when
+   facing the globe head-on) - i.e. not mirrored. */
+function toXYZ(lon, lat, r) {
+  const lo = (lon * Math.PI) / 180;
+  const la = (lat * Math.PI) / 180;
+  const cl = Math.cos(la);
+  return [-cl * Math.cos(lo) * r, Math.sin(la) * r, cl * Math.sin(lo) * r];
+}
+
+/* ---------------- scene ---------------- */
+
+const scene = new THREE.Scene();
+// near/far kept tight around the range the camera actually operates in
+// (minDistance..maxDistance below) - a much wider range like 1..1000 wastes
+// most of the depth buffer's precision on distances we never use, which
+// showed up as land/border/ocean z-fighting.
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 8, 650);
+camera.position.set(0, 0, R * 2.7);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x05070a, 1);
+app.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enablePan = false;
+controls.enableDamping = false; // direct 1:1 drag, no momentum/coasting
+controls.zoomSpeed = 0.6;
+controls.minDistance = R * 1.22;
+controls.maxDistance = R * 4.2;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.5;
+
+// Slower drag-rotate the more you're zoomed in, so a small mouse move
+// doesn't send a close-up view spinning past.
+function updateRotateSpeed() {
+  const t = THREE.MathUtils.clamp((camera.position.length() - controls.minDistance) / (controls.maxDistance - controls.minDistance), 0, 1);
+  controls.rotateSpeed = THREE.MathUtils.lerp(0.2, 0.6, t);
+}
+
+function stopAutoRotate() {
+  controls.autoRotate = false;
+  hint.style.opacity = "0";
+}
+let downX = 0, downY = 0, downT = 0;
+let downOnCanvas = false; // pointerup below is global (so a drag that ends
+  // off-canvas still completes), but satBox is now a real interactive
+  // overlay (Leaflet) that can sit on top of the canvas while a country is
+  // selected - without this flag, a gesture that STARTS on satBox (so the
+  // canvas pointerdown below never fires, never resetting downX/downY/camAnim)
+  // would still hit this global pointerup and run handleClick against stale
+  // coordinates from a previous, unrelated click.
+let camAnim = null;
+renderer.domElement.addEventListener("pointerdown", (e) => {
+  stopAutoRotate();
+  camAnim = null; // dragging cancels any in-progress click-to-center animation
+  app.classList.add("dragging");
+  downOnCanvas = true;
+  downX = e.clientX; downY = e.clientY; downT = performance.now();
+});
+addEventListener("pointerup", (e) => {
+  app.classList.remove("dragging");
+  if (!downOnCanvas) return;
+  downOnCanvas = false;
+  const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+  if (moved < 6 && performance.now() - downT < 500) handleClick(e.clientX, e.clientY);
+});
+renderer.domElement.addEventListener("wheel", stopAutoRotate, { once: true, passive: true });
+
+const ACCENT = new THREE.Color(0xe0a458);
+
+/* ocean sphere - just a hair below the land shell's radius (R, below): small
+   enough that land doesn't visibly float off the surface, but enough to
+   cover the occasional hairline gap where two adaptively-subdivided
+   triangles disagree on how many points to put along a shared edge. Land
+   also carries a depth-buffer polygonOffset (not a radius change) so it
+   wins ties against this sphere without moving in 3D. */
+const OCEAN_R = R * 0.998;
+const oceanMesh = new THREE.Mesh(
+  new THREE.SphereGeometry(OCEAN_R, 64, 64),
+  new THREE.MeshBasicMaterial({ color: 0x0a0d13 })
+);
+scene.add(oceanMesh);
+
+/* graticule */
+{
+  const pos = [];
+  const segs = 72;
+  for (let lat = -80; lat <= 80; lat += 20) {
+    for (let i = 0; i < segs; i++) {
+      pos.push(...toXYZ((i / segs) * 360 - 180, lat, R * 1.0006), ...toXYZ(((i + 1) / segs) * 360 - 180, lat, R * 1.0006));
+    }
+  }
+  // Stop short of the poles - meridians converging into the pole coincide
+  // with Antarctica's pole-fanned triangles, whose 2D-lon/lat subdivision
+  // gets badly distorted that close to a pole and leaves gaps the graticule
+  // would otherwise show through as a spoke pattern.
+  for (let lon = -180; lon < 180; lon += 20) {
+    for (let i = 0; i < segs; i++) {
+      pos.push(...toXYZ(lon, (i / segs) * 160 - 80, R * 1.0006), ...toXYZ(lon, ((i + 1) / segs) * 160 - 80, R * 1.0006));
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  scene.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0x1c2430, transparent: true, opacity: 0.5 })));
+}
+
+/* atmosphere rim glow */
+{
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: `varying vec3 vN; void main(){ vN=normalize(normalMatrix*normal); gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+    fragmentShader: `varying vec3 vN; void main(){ float i=pow(0.64-dot(vN,vec3(0.0,0.0,1.0)),2.2); gl_FragColor=vec4(0.4,0.55,0.78,1.0)*i*1.5; }`,
+    blending: THREE.AdditiveBlending,
+    side: THREE.BackSide,
+    transparent: true,
+    depthWrite: false,
+  });
+  scene.add(new THREE.Mesh(new THREE.SphereGeometry(R * 1.08, 48, 48), mat));
+}
+
+/* ---------------- land: triangulate once, one merged mesh ---------------- */
+
+// Land sits exactly at R (flush with the ocean, see OCEAN_R above). Borders
+// and the hover outline are thin lines, not full fills, so a small radius
+// offset above R to guarantee they draw above land is not visually a
+// "floating" gap the way offsetting the whole landmass was.
+const BORDER_R = R * 1.002;
+const HOVER_R = R * 1.003;
+
+function triangulate(polyRings) {
+  const verts2D = [];
+  const holeIdx = [];
+  for (let ri = 0; ri < polyRings.length; ri++) {
+    if (ri > 0) holeIdx.push(verts2D.length / 2);
+    for (const pt of polyRings[ri]) verts2D.push(pt[0], pt[1]);
+  }
+  return { verts2D, idx: earcut(verts2D, holeIdx.length ? holeIdx : null, 2) };
+}
+
+// A flat triangle between 3 points on a sphere is a chord, not an arc, so
+// it dips below the true surface - badly enough for large, sparse interior
+// triangles (e.g. Chad, DR Congo) to sink below the ocean sphere and get
+// painted over. Recursively split any triangle with a long edge so the mesh
+// keeps hugging the sphere.
+const MAX_TRI_EDGE_DEG = 3;
+function edgeLen(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
+function midpt(a, b) { return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; }
+// Bring lon close to baseLon (within 180deg) - without this, two points that
+// are geographically adjacent but straddle the -180/180 seam look ~360deg
+// apart, which blows up edge-length/subdivision math. toXYZ is periodic in
+// longitude so this never changes the final 3D position.
+function unwrapLon(baseLon, lon) {
+  while (lon - baseLon > 180) lon -= 360;
+  while (lon - baseLon < -180) lon += 360;
+  return lon;
+}
+// Straight political borders (US/Canada, Egypt/Libya, Libya/Chad,
+// Mali/Mauritania...) simplify down to just their 2 endpoints, sometimes
+// many degrees apart - drawn as one straight 3D chord, that dips well below
+// the (subdivided, sphere-hugging) land surface via the same sagitta effect
+// land triangles had, so the line sinks inside the land and disappears.
+// Subdivide long border edges the same way land triangles are.
+function pushGeoLine(lon1, lat1, lon2, lat2, r, out) {
+  // Antarctica's ring is a pole-encircling landmass represented as a simple
+  // polygon by cutting a slit to the pole along the antimeridian - invisible
+  // in the (azimuthal) fill, but drawing it as a line produces a stray
+  // straight segment across the continent.
+  if (Math.abs(lon1) > 179.9 && Math.abs(lon2) > 179.9) return;
+  const lon2u = unwrapLon(lon1, lon2);
+  const steps = Math.max(1, Math.ceil(Math.hypot(lon2u - lon1, lat2 - lat1) / MAX_TRI_EDGE_DEG));
+  let prev = toXYZ(lon1, lat1, r);
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps;
+    const p = toXYZ(lon1 + (lon2u - lon1) * t, lat1 + (lat2 - lat1) * t, r);
+    out.push(prev[0], prev[1], prev[2], p[0], p[1], p[2]);
+    prev = p;
+  }
+}
+// Adaptive quadrisection - stop recursing once the CURRENT sub-triangle's
+// edges are all short enough. Cheap (small triangles from an already-dense
+// coastline barely recurse at all), but two triangles sharing an edge can
+// stop at different depths if their OTHER edges differ, leaving a hairline
+// T-junction crack. A uniform per-polygon depth would avoid that, but was
+// tried and reverted: forcing it low enough to stay fast for countries with
+// thousands of top-level triangles (Russia, Canada) also starved the one
+// huge sparse triangle that actually needs deep subdivision, bringing back
+// the original "holes in big countries" bug. Adaptive is the correct
+// trade-off; residual hairline cracks are masked by a small land/ocean
+// radius gap instead (see OCEAN_R above).
+function subdivideTri(a, b, c, out, depth) {
+  if (depth <= 0 || Math.max(edgeLen(a, b), edgeLen(b, c), edgeLen(c, a)) <= MAX_TRI_EDGE_DEG) {
+    out.push(a, b, c);
+    return;
+  }
+  const ab = midpt(a, b), bc = midpt(b, c), ca = midpt(c, a);
+  subdivideTri(a, ab, ca, out, depth - 1);
+  subdivideTri(ab, b, bc, out, depth - 1);
+  subdivideTri(ca, bc, c, out, depth - 1);
+  subdivideTri(ab, bc, ca, out, depth - 1);
+}
+
+// Triangulate a polygon (with holes) and append flat 3D positions
+// (non-indexed) at the given radius into `out`, subdividing large triangles.
+// Appends numbers one triangle at a time (never spreads a big array as call
+// args - that alone can blow the stack for a large, heavily-subdivided
+// country).
+function polygonToPositions(polyRings, r, out) {
+  const { verts2D, idx } = triangulate(polyRings);
+  const tris2D = [];
+  for (let t = 0; t < idx.length; t += 3) {
+    const a = [verts2D[idx[t] * 2], verts2D[idx[t] * 2 + 1]];
+    const b = [unwrapLon(a[0], verts2D[idx[t + 1] * 2]), verts2D[idx[t + 1] * 2 + 1]];
+    const c = [unwrapLon(a[0], verts2D[idx[t + 2] * 2]), verts2D[idx[t + 2] * 2 + 1]];
+    subdivideTri(a, b, c, tris2D, 10);
+  }
+  for (let i = 0; i < tris2D.length; i++) {
+    const p = toXYZ(tris2D[i][0], tris2D[i][1], r);
+    out.push(p[0], p[1], p[2]);
+  }
+}
+
+// Antarctica's boundary isn't star-shaped around the pole (the Antarctic
+// Peninsula juts far out and back), so fanning every boundary point straight
+// to the pole self-overlaps and leaves gaps there. Instead, project to an
+// azimuthal-equidistant plane centered on the south pole (angle = longitude,
+// radius = angular distance from the pole) - that turns the region into an
+// ordinary flat simple polygon with no pole singularity and no antimeridian
+// seam, so it can go through the exact same earcut + subdivide pipeline as
+// every other country.
+function poleProject(lon, lat) {
+  const rho = lat + 90;
+  const th = (lon * Math.PI) / 180;
+  return [rho * Math.cos(th), rho * Math.sin(th)];
+}
+function poleUnproject(x, y) {
+  const rho = Math.hypot(x, y);
+  return [(Math.atan2(y, x) * 180) / Math.PI, rho - 90];
+}
+function antarcticaToPositions(ring, r, out) {
+  const verts2D = [];
+  for (const [lo, la] of ring) {
+    const [x, y] = poleProject(lo, la);
+    verts2D.push(x, y);
+  }
+  const idx = earcut(verts2D, null, 2);
+  const tris2D = [];
+  for (let t = 0; t < idx.length; t += 3) {
+    const a = [verts2D[idx[t] * 2], verts2D[idx[t] * 2 + 1]];
+    const b = [verts2D[idx[t + 1] * 2], verts2D[idx[t + 1] * 2 + 1]];
+    const c = [verts2D[idx[t + 2] * 2], verts2D[idx[t + 2] * 2 + 1]];
+    subdivideTri(a, b, c, tris2D, 10);
+  }
+  for (let i = 0; i < tris2D.length; i++) {
+    const [lo, la] = poleUnproject(tris2D[i][0], tris2D[i][1]);
+    const p = toXYZ(lo, la, r);
+    out.push(p[0], p[1], p[2]);
+  }
+}
+
+const TINY_RADIUS_DEG = 0.25;
+
+const landPositions = [];
+const borderPositions = [];
+const ringPositions = [];
+const ringFillPositions = [];
+const bboxes = new Array(DATA.length);
+// bboxes' minLon/maxLon are naive min/max over raw ring points - fine as a
+// (loose, safe-to-over-include) fast-reject in findEntityAt, but wrong for
+// anything that needs the country's actual angular width: a country whose
+// polygon points straddle the +/-180 meridian (Russia, the USA via the
+// Aleutians, Fiji, Antarctica circling the whole pole) gets a naive lonSpan
+// near 360 degrees - "the whole globe" - which fed into computeZoomDistance
+// clamps the zoom to (near) maxDistance, and fed into satMap.flyToBounds
+// zooms the satellite view out to fit "the whole world" instead of the
+// country. lonRangeTrue instead measures each point's signed offset from the
+// entity's own centroid (already antimeridian-safe - it's an average of unit
+// vectors in 3D, computed in build_data.py) wrapped to +/-180 - that's a
+// correct angular span for any real country (none spans more than half the
+// globe from its own centroid), and the resulting min/max can legitimately
+// fall outside +/-180 (e.g. -190), which Leaflet bounds handle natively.
+const lonRangeTrue = new Array(DATA.length);
+function wrapDeltaDeg(lon, ref) {
+  let d = lon - ref;
+  while (d > 180) d -= 360;
+  while (d < -180) d += 360;
+  return d;
+}
+
+// The Natural Earth "Antarctica" feature is a cluster of ~100 polygons -
+// the continental mainland (whose ring actually encircles the pole) plus a
+// long tail of small separate offshore islands. Only the true pole-encircling
+// ring can be pole-fanned; treating every polygon in the cluster that way
+// stretched giant wedges from small islands all the way to the pole.
+function isPoleRing(ring) {
+  let minLon = 180, maxLon = -180;
+  for (const [lo] of ring) { if (lo < minLon) minLon = lo; if (lo > maxLon) maxLon = lo; }
+  return maxLon - minLon > 300;
+}
+
+for (let ei = 0; ei < DATA.length; ei++) {
+  const ent = DATA[ei];
+  const isAntarctica = ent.n === "Antarctica";
+  let minLon = 180, maxLon = -180, minLat = 90, maxLat = -90;
+  let minLonDelta = Infinity, maxLonDelta = -Infinity;
+  const refLon = ent.c[0];
+
+  for (const poly of ent.rings) {
+    const outer = poly[0];
+    for (const [lo, la] of outer) {
+      if (lo < minLon) minLon = lo;
+      if (lo > maxLon) maxLon = lo;
+      if (la < minLat) minLat = la;
+      if (la > maxLat) maxLat = la;
+      const d = wrapDeltaDeg(lo, refLon);
+      if (d < minLonDelta) minLonDelta = d;
+      if (d > maxLonDelta) maxLonDelta = d;
+    }
+
+    if (isAntarctica && isPoleRing(outer)) {
+      // Encircles the pole - a flat lon/lat triangulation can't represent
+      // that, so fan it from the pole.
+      antarcticaToPositions(outer, R, landPositions);
+    } else {
+      polygonToPositions(poly, R, landPositions);
+    }
+
+    for (const ring of poly) {
+      const n = ring.length;
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        pushGeoLine(ring[i][0], ring[i][1], ring[j][0], ring[j][1], BORDER_R, borderPositions);
+      }
+    }
+  }
+
+  bboxes[ei] = [minLon, maxLon, minLat, maxLat];
+  lonRangeTrue[ei] = [refLon + minLonDelta, refLon + maxLonDelta];
+
+  if (ent.tiny) {
+    const [clon, clat] = ent.c;
+    const center = new THREE.Vector3(...toXYZ(clon, clat, 1)).normalize();
+    const arbitrary = Math.abs(center.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+    const t1 = new THREE.Vector3().crossVectors(center, arbitrary).normalize();
+    const t2 = new THREE.Vector3().crossVectors(center, t1).normalize();
+    const rho = THREE.MathUtils.degToRad(TINY_RADIUS_DEG);
+    const segs = 32;
+    const centerPt = new THREE.Vector3().copy(center).multiplyScalar(BORDER_R);
+    let prev = null;
+    for (let i = 0; i <= segs; i++) {
+      const theta = (i / segs) * Math.PI * 2;
+      const dir = new THREE.Vector3()
+        .addScaledVector(center, Math.cos(rho))
+        .addScaledVector(t1, Math.sin(rho) * Math.cos(theta))
+        .addScaledVector(t2, Math.sin(rho) * Math.sin(theta))
+        .normalize()
+        .multiplyScalar(BORDER_R);
+      if (prev) {
+        ringPositions.push(prev.x, prev.y, prev.z, dir.x, dir.y, dir.z);
+        ringFillPositions.push(centerPt.x, centerPt.y, centerPt.z, prev.x, prev.y, prev.z, dir.x, dir.y, dir.z);
+      }
+      prev = dir;
+    }
+  }
+}
+
+const landGeo = new THREE.BufferGeometry();
+landGeo.setAttribute("position", new THREE.Float32BufferAttribute(landPositions, 3));
+scene.add(new THREE.Mesh(landGeo, new THREE.MeshBasicMaterial({
+  color: 0x1c212b, side: THREE.DoubleSide,
+  // Depth-buffer-only bias (doesn't move the geometry) so land reliably
+  // wins ties against the same-radius ocean sphere without floating above it.
+  polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+})));
+
+const borderGeo = new THREE.BufferGeometry();
+borderGeo.setAttribute("position", new THREE.Float32BufferAttribute(borderPositions, 3));
+scene.add(new THREE.LineSegments(borderGeo, new THREE.LineBasicMaterial({ color: 0x4a5568, transparent: true, opacity: 0.55 })));
+
+const ringFillGeo = new THREE.BufferGeometry();
+ringFillGeo.setAttribute("position", new THREE.Float32BufferAttribute(ringFillPositions, 3));
+scene.add(new THREE.Mesh(ringFillGeo, new THREE.MeshBasicMaterial({ color: ACCENT, side: THREE.DoubleSide, transparent: true, opacity: 0.22 })));
+
+const ringGeo = new THREE.BufferGeometry();
+ringGeo.setAttribute("position", new THREE.Float32BufferAttribute(ringPositions, 3));
+scene.add(new THREE.LineSegments(ringGeo, new THREE.LineBasicMaterial({ color: ACCENT, transparent: true, opacity: 0.5 })));
+
+/* ---------------- hover: plain 2D point-in-polygon, no per-frame raycasting ---------------- */
+
+function pointInRing(lon, lat, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+    if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function angularDistDeg(lon1, lat1, lon2, lat2) {
+  const a = toXYZ(lon1, lat1, 1);
+  const b = toXYZ(lon2, lat2, 1);
+  const dot = Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]));
+  return (Math.acos(dot) * 180) / Math.PI;
+}
+
+function findEntityAt(lon, lat) {
+  // Micro-nations are hard to hit precisely at globe scale - their locator
+  // circle is the actual hover target, checked first.
+  for (let ei = 0; ei < DATA.length; ei++) {
+    const ent = DATA[ei];
+    if (ent.tiny && angularDistDeg(lon, lat, ent.c[0], ent.c[1]) <= TINY_RADIUS_DEG) return ei;
+  }
+  let best = -1, bestArea = Infinity;
+  for (let ei = 0; ei < DATA.length; ei++) {
+    const ent = DATA[ei];
+    if (ent.tiny) continue;
+    const [minLon, maxLon, minLat, maxLat] = bboxes[ei];
+    if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
+    let hit = false;
+    for (const poly of ent.rings) {
+      if (pointInRing(lon, lat, poly[0])) { hit = true; break; }
+    }
+    if (hit && ent.a < bestArea) { best = ei; bestArea = ent.a; }
+  }
+  return best;
+}
+
+// Hover outlines the country's border; selection fills the land. Both use
+// the same accent color so they read as one visual language.
+function buildOutlinePositions(ent, r) {
+  const pos = [];
+  for (const poly of ent.rings) {
+    for (const ring of poly) {
+      const n = ring.length;
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        pushGeoLine(ring[i][0], ring[i][1], ring[j][0], ring[j][1], r, pos);
+      }
+    }
+  }
+  return pos;
+}
+
+const highlightGeo = new THREE.BufferGeometry();
+const highlightLine = new THREE.LineSegments(highlightGeo, new THREE.LineBasicMaterial({
+  color: ACCENT, transparent: true, opacity: 0.95,
+}));
+highlightLine.visible = false;
+scene.add(highlightLine);
+
+function buildHighlightGeo(ent, geo) {
+  const pos = [];
+  const isAntarctica = ent.n === "Antarctica";
+  for (const poly of ent.rings) {
+    if (isAntarctica && isPoleRing(poly[0])) antarcticaToPositions(poly[0], HOVER_R, pos);
+    else polygonToPositions(poly, HOVER_R, pos);
+  }
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeBoundingSphere();
+}
+
+const selectGeo = new THREE.BufferGeometry();
+const selectMesh = new THREE.Mesh(selectGeo, new THREE.MeshBasicMaterial({
+  color: ACCENT, side: THREE.DoubleSide, transparent: true, opacity: 0.8,
+  polygonOffset: true, polygonOffsetFactor: -8, polygonOffsetUnits: -8,
+}));
+selectMesh.visible = false;
+scene.add(selectMesh);
+
+let hoveredIndex = -1;
+function clearHover() {
+  hoveredIndex = -1;
+  highlightLine.visible = false;
+  hoverNameEl.textContent = "—";
+}
+function setHover(ei) {
+  if (ei === hoveredIndex) return;
+  hoveredIndex = ei;
+  const ent = DATA[ei];
+  highlightGeo.setAttribute("position", new THREE.Float32BufferAttribute(buildOutlinePositions(ent, HOVER_R), 3));
+  highlightGeo.computeBoundingSphere();
+  highlightLine.visible = true;
+  hoverNameEl.textContent = ent.n + (ent.main ? "" : " (territory)");
+}
+
+// Animate the camera to center on (lon,lat) at a given distance - the
+// direction is slerped (great-circle arc around the globe) rather than
+// lerped, which would cut straight through the globe's interior.
+function animateCameraTo(lon, lat, distance, duration = 700) {
+  camAnim = {
+    fromDir: camera.position.clone().normalize(),
+    toDir: new THREE.Vector3(...toXYZ(lon, lat, 1)).normalize(),
+    fromDist: camera.position.length(),
+    toDist: distance,
+    start: performance.now(),
+    duration,
+  };
+}
+function updateCameraAnim() {
+  if (!camAnim) return;
+  const t = Math.min(1, (performance.now() - camAnim.start) / camAnim.duration);
+  const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; // ease-in-out
+  const angle = camAnim.fromDir.angleTo(camAnim.toDir);
+  // .clone() here is load-bearing, not style: multiplyScalar below mutates
+  // `dir` in place. Without cloning, this branch (fromDir≈toDir - e.g.
+  // reselecting the country the camera is already centered on) would scale
+  // camAnim.toDir itself a little further every frame it runs, compounding
+  // frame over frame until OrbitControls clamps the exploded distance to
+  // maxDistance - full zoom-out, direction unchanged since scaling a vector
+  // doesn't rotate it, which is exactly what made this look like "the camera
+  // doesn't move, it just zooms out to max".
+  const dir = angle < 1e-4
+    ? camAnim.toDir.clone()
+    : camAnim.fromDir.clone().applyAxisAngle(new THREE.Vector3().crossVectors(camAnim.fromDir, camAnim.toDir).normalize(), angle * e);
+  camera.position.copy(dir.multiplyScalar(THREE.MathUtils.lerp(camAnim.fromDist, camAnim.toDist, e)));
+  if (t >= 1) camAnim = null;
+}
+
+// Frame the clicked country so it fills a comfortable, consistent chunk of
+// the screen regardless of its physical size - a fixed relative zoom step
+// made tiny nations stay tiny and could zoom absurdly close on huge ones.
+// The floor used to be a fixed R*1.8 (180), which is bigger than the
+// computed distance for most small-to-medium countries (Romania ~121,
+// Kosovo ~107) - so both got clamped to the same 180 and looked identically
+// zoomed. The floor is now just the app's own closest allowed zoom, so
+// distance keeps tracking actual size all the way down to genuinely tiny
+// countries.
+function computeZoomDistance(ei) {
+  const [, , minLat, maxLat] = bboxes[ei];
+  const [minLonT, maxLonT] = lonRangeTrue[ei];
+  const midLat = (minLat + maxLat) / 2;
+  const latSpan = maxLat - minLat;
+  const lonSpan = (maxLonT - minLonT) * Math.cos(THREE.MathUtils.degToRad(midLat));
+  const rho = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Math.max(latSpan, lonSpan) / 2, 0.5, 60));
+  const targetAngle = ((camera.fov * Math.PI) / 180 / 2) * 0.6; // country radius fills most of the half-FOV
+  const dist = R * Math.cos(rho) + (R * Math.sin(rho)) / Math.tan(targetAngle);
+  return THREE.MathUtils.clamp(dist, controls.minDistance, controls.maxDistance);
+}
+
+let selectedIndex = -1;
+function clearSelection() {
+  selectedIndex = -1;
+  selectMesh.visible = false;
+  targetBox.style.opacity = "0";
+  satBox.style.opacity = "0";
+  satBox.style.pointerEvents = "none";
+  leaderLine.setAttribute("points", "");
+}
+function setSelection(ei) {
+  selectedIndex = ei;
+  const ent = DATA[ei];
+  buildHighlightGeo(ent, selectGeo);
+  selectMesh.visible = true;
+  targetNameEl.textContent = ent.n;
+  targetSubEl.textContent = ent.main ? "" : "overseas territory";
+  targetSubEl.style.display = ent.main ? "none" : "block";
+  targetBox.style.opacity = "1";
+  // Click to select also centers and zooms to fit the country.
+  animateCameraTo(ent.c[0], ent.c[1], computeZoomDistance(ei));
+  // Satellite view frames the whole country (not the click point) and stays
+  // interactive - user can pan/zoom it freely afterward without it jumping
+  // back, since nothing re-triggers this until a new/cleared selection.
+  const [, , minLat, maxLat] = bboxes[ei];
+  const [minLonT, maxLonT] = lonRangeTrue[ei];
+  satBox.style.opacity = "1";
+  satBox.style.pointerEvents = "auto";
+  satMap.flyToBounds([[minLat, minLonT], [maxLat, maxLonT]], { padding: [24, 24], duration: 0.8 });
+}
+function handleClick(x, y) {
+  const ll = screenToLonLat(x, y);
+  const ei = ll ? findEntityAt(ll[0], ll[1]) : -1;
+  if (ei < 0 || ei === selectedIndex) clearSelection();
+  else setSelection(ei);
+}
+
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+
+function screenToLonLat(x, y) {
+  ndc.x = (x / innerWidth) * 2 - 1;
+  ndc.y = -(y / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(ndc, camera);
+  const hit = raycaster.intersectObject(oceanMesh, false)[0];
+  if (!hit) return null;
+  const p = hit.point;
+  const lat = (Math.asin(THREE.MathUtils.clamp(p.y / OCEAN_R, -1, 1)) * 180) / Math.PI;
+  const lon = (Math.atan2(p.z, -p.x) * 180) / Math.PI;
+  return [lon, lat];
+}
+
+function formatCoord(lon, lat) {
+  return `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? "N" : "S"}, ${Math.abs(lon).toFixed(1)}°${lon >= 0 ? "E" : "W"}`;
+}
+
+renderer.domElement.addEventListener("pointermove", (e) => {
+  const ll = screenToLonLat(e.clientX, e.clientY);
+  if (!ll) { clearHover(); hoverCoordEl.textContent = ""; return; }
+  hoverCoordEl.textContent = formatCoord(ll[0], ll[1]);
+  const ei = findEntityAt(ll[0], ll[1]);
+  if (ei < 0) clearHover(); else setHover(ei);
+});
+renderer.domElement.addEventListener("pointerleave", () => { clearHover(); hoverCoordEl.textContent = ""; });
+
+/* ---------------- selected-country leader line (2-segment elbow) ---------------- */
+
+const leaderTmp = new THREE.Vector3();
+function updateLeaderLine() {
+  if (selectedIndex < 0) return;
+  const ent = DATA[selectedIndex];
+  const p = toXYZ(ent.c[0], ent.c[1], R * 1.02);
+  leaderTmp.set(p[0], p[1], p[2]);
+  const facing = leaderTmp.dot(camera.position) > 0;
+  if (!facing) { leaderLine.setAttribute("points", ""); return; }
+  leaderTmp.project(camera);
+  const sx = (leaderTmp.x * 0.5 + 0.5) * innerWidth;
+  const sy = (-leaderTmp.y * 0.5 + 0.5) * innerHeight;
+  const box = targetBox.getBoundingClientRect();
+  const anchorX = box.left + box.width / 2;
+  const anchorY = box.top + box.height / 2;
+  // First leg (from the country) is diagonal, second leg (into the box) is
+  // horizontal - elbow sits at the box's height, offset toward the country.
+  const elbowX = sx + (anchorX - sx) * 0.55;
+  const elbowY = anchorY;
+  leaderLine.setAttribute("points", `${sx},${sy} ${elbowX},${elbowY} ${anchorX},${anchorY}`);
+}
+
+// Stack starts 10% from the top, in both modes below - only LEFT ever
+// differs, and it's always written as a px number (never "auto" or a %) so
+// the CSS transition can actually animate between curve and static mode;
+// mixing units/auto is what silently killed the transition before.
+const PANEL_RENDER_MARGIN = 56; // visual gap between the globe's edge and the boxes
+// Deciding whether curve mode "fits" uses a smaller margin than the boxes
+// actually render with - otherwise a bigger visual offset would also make
+// it bail to static sooner, which is backwards from what we want (stay in
+// dynamic/curve mode as long as reasonably possible).
+const PANEL_FIT_MARGIN = 12;
+// As the globe shrinks (zooming out), its edge keeps sliding left toward
+// screen center, dragging the boxes with it. Past this point that drift
+// stops - the curve math keeps running, just pinned to this radius, so the
+// boxes freeze in place instead of creeping further left. This is a floor
+// on the radius used for the curve math, not a mode switch: no jump to a
+// different layout, it just stops moving.
+const PANEL_MIN_PIXEL_RADIUS = 300;
+function updateInfoPanelPosition() {
+  const dist = camera.position.length();
+  const theta = Math.asin(Math.min(1, R / dist));
+  const fovRad = (camera.fov * Math.PI) / 180;
+  const rawPixelRadius = (Math.tan(theta) / Math.tan(fovRad / 2)) * (innerHeight / 2);
+  const pixelRadius = Math.max(rawPixelRadius, PANEL_MIN_PIXEL_RADIUS);
+  const cx = innerWidth / 2, cy = innerHeight / 2;
+  const gap = 8, pad = 8;
+  const edgeXAt = (y) => {
+    const dy = Math.abs(y - cy);
+    return dy >= pixelRadius ? cx : cx + Math.sqrt(pixelRadius * pixelRadius - dy * dy);
+  };
+
+  const hRect = hoverBox.getBoundingClientRect();
+  const tRect = targetBox.getBoundingClientRect();
+  const hw = hRect.width || 140, hh = hRect.height || 60;
+  const tw = tRect.width || 210, th = tRect.height || 60;
+
+  const hoverTop = innerHeight * 0.1;
+  const targetTop = hoverTop + hh + gap;
+  const hoverEdge = edgeXAt(hoverTop + hh / 2);
+  const targetEdge = edgeXAt(targetTop + th / 2);
+
+  const fits = hoverEdge + PANEL_FIT_MARGIN + hw <= innerWidth - pad
+    && targetEdge + PANEL_FIT_MARGIN + tw <= innerWidth - pad
+    && targetTop + th <= innerHeight - pad;
+
+  const staticLeft = (w) => innerWidth - innerWidth * 0.2 - w;
+  // PANEL_FIT_MARGIN (used above to decide "fits") is deliberately smaller
+  // than PANEL_RENDER_MARGIN (used here for the actual position) so curve
+  // mode isn't abandoned too eagerly - see the comment on PANEL_FIT_MARGIN.
+  // That gap means a curve-mode box can still land past the viewport edge;
+  // clamp it back on screen rather than widen the fit check and lose the
+  // "stay in curve mode" behavior that gap exists for.
+  const clampLeft = (left, w) => Math.min(left, innerWidth - pad - w);
+  const hoverLeft = clampLeft(fits ? hoverEdge + PANEL_RENDER_MARGIN : staticLeft(hw), hw);
+  const targetLeft = clampLeft(fits ? targetEdge + PANEL_RENDER_MARGIN : staticLeft(tw), tw);
+
+  hoverBox.style.left = hoverLeft + "px";
+  hoverBox.style.top = hoverTop + "px";
+  targetBox.style.left = targetLeft + "px";
+  targetBox.style.top = targetTop + "px";
+}
+
+/* ---------------- render loop ---------------- */
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+function animate() {
+  requestAnimationFrame(animate);
+  updateCameraAnim();
+  updateRotateSpeed();
+  controls.update();
+  updateLeaderLine();
+  updateInfoPanelPosition();
+  renderer.render(scene, camera);
+}
+
+loading.style.opacity = "0";
+setTimeout(() => (loading.style.display = "none"), 300);
+animate();
+</script>
+</body>
+</html>

@@ -1,68 +1,58 @@
 #!/usr/bin/env python3
 """
-Single entry point for the globe build: regenerates entities data from
+Single entry point for the globe build. Regenerates entities data from
 ne50.geojson via build_data.py, then splices it into template.html to
 produce the final self-contained globe.html.
 
 Usage:
-  python3 build.py                 # full dataset -> ../globe.html
-  python3 build.py --simple        # no dependencies/territories, no non-UN-recognized
-                                    # states, no small islands/microstates -> ../globe_simple.html
-  python3 build.py --game          # simple, plus no microstates at all (non-island ones
-                                    # merged into their closest neighbor) -> ../globe_game.html
-  python3 build.py --simple --min-area 1.0 --out /path/to/out.html
-
-Note: the checked-in entities.json (full mode) has two manual merges
-(Jersey+Guernsey, Saint Martin+Sint Maarten) applied on top of what
-build_data.py itself produces - a plain `--out entities.json` full rebuild
-would lose those, so full mode reuses the existing file instead of
-regenerating it.
+  python3 build.py                  # default (simple) tier -> ../globe.html
+  python3 build.py --all            # everything - all dependencies, disputed
+                                     # territories, microstates, tiny islands
+                                     # -> ../globe_all.html
+  python3 build.py --minimal        # simple, minus ALL microstates too
+                                     # -> ../globe_minimal.html
+  python3 build.py --min-area 1.0 --out /path/to/out.html
 """
 import argparse, os, subprocess, sys
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(SRC_DIR)
-DEFAULT_FULL_OUT = os.path.join(PROJECT_DIR, 'globe.html')
-DEFAULT_SIMPLE_OUT = os.path.join(PROJECT_DIR, 'globe_simple.html')
-DEFAULT_GAME_OUT = os.path.join(PROJECT_DIR, 'globe_game.html')
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--simple', action='store_true',
-                     help='build the simplified globe (see build_data.py --simple)')
-parser.add_argument('--game', action='store_true',
-                     help='build the game globe - simple, minus all microstates (see build_data.py --game)')
-parser.add_argument('--min-area', type=float, default=None,
-                     help='forwarded to build_data.py --min-area (only meaningful with --simple/--game)')
-parser.add_argument('--data', default=None,
-                     help='use an existing entities json instead of regenerating it '
-                          '(e.g. the hand-merged entities.json for full mode)')
-parser.add_argument('--out', default=None, help='output html path')
+tier_group = parser.add_mutually_exclusive_group()
+tier_group.add_argument('--all', action='store_true', help='build the --all tier (see build_data.py --all).')
+tier_group.add_argument('--minimal', action='store_true', help='build the --minimal tier (see build_data.py --minimal).')
+parser.add_argument('--min-area', type=float, default=None, help='forwarded to build_data.py --min-area.')
+parser.add_argument('--simplify-tolerance', type=float, default=None, help='forwarded to build_data.py --simplify-tolerance.')
+parser.add_argument('--data', default=None, help='use an existing entities json instead of regenerating it.')
+parser.add_argument('--out', default=None, help='output html path.')
 args = parser.parse_args()
 
-TIER = 'game' if args.game else ('simple' if args.simple else 'full')
+TIER = 'minimal' if args.minimal else ('all' if args.all else 'simple')
 
 if args.data:
     data_path = args.data
 else:
-    data_path = os.path.join(SRC_DIR, {'game': 'entities.game.json', 'simple': 'entities.simple.json',
-                                        'full': 'entities.json'}[TIER])
-    if TIER != 'full' or not os.path.exists(data_path):
-        cmd = [sys.executable, os.path.join(SRC_DIR, 'build_data.py'), '--out', data_path]
-        if args.game:
-            cmd.append('--game')
-        elif args.simple:
-            cmd.append('--simple')
-        if args.min_area is not None:
-            cmd += ['--min-area', str(args.min_area)]
-        subprocess.run(cmd, check=True)
-    else:
-        print('using existing', data_path, '(pass --data to force, or delete it to regenerate)')
+    data_path = os.path.join(SRC_DIR, {'all': 'entities.all.json', 'minimal': 'entities.minimal.json',
+                                        'simple': 'entities.json'}[TIER])
+    cmd = [sys.executable, os.path.join(SRC_DIR, 'build_data.py'), '--out', data_path]
+    if args.all:
+        cmd.append('--all')
+    elif args.minimal:
+        cmd.append('--minimal')
+    if args.min_area is not None:
+        cmd += ['--min-area', str(args.min_area)]
+    if args.simplify_tolerance is not None:
+        cmd += ['--simplify-tolerance', str(args.simplify_tolerance)]
+    subprocess.run(cmd, check=True)
 
 tpl = open(os.path.join(SRC_DIR, 'template.html')).read()
 data = open(data_path).read()
 html = tpl.replace('__DATA__', data)
 
-out_path = args.out or {'game': DEFAULT_GAME_OUT, 'simple': DEFAULT_SIMPLE_OUT, 'full': DEFAULT_FULL_OUT}[TIER]
+out_path = args.out or os.path.join(PROJECT_DIR, {
+    'all': 'globe_all.html', 'minimal': 'globe_minimal.html', 'simple': 'globe.html',
+}[TIER])
 with open(out_path, 'w') as fh:
     fh.write(html)
 print('wrote', out_path, '(%d bytes)' % os.path.getsize(out_path))
